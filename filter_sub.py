@@ -66,8 +66,8 @@ def parse_userinfo(header: str | None) -> dict[str, int]:
 
 
 def fmt_bytes(n: float) -> str:
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if n < 1024 or unit == "TB":
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
             if unit == "B":
                 return f"{int(n)}B"
             s = f"{n:.1f}"
@@ -75,7 +75,7 @@ def fmt_bytes(n: float) -> str:
                 s = s[:-2]
             return f"{s}{unit}"
         n /= 1024
-    return f"{n}B"
+    return f"{n}GB"
 
 
 def usage_bar(percent: float, width: int = 10) -> str:
