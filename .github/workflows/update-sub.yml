@@ -2,17 +2,33 @@ name: Update cleaned subscription
 
 on:
   schedule:
-    - cron: "0 */6 * * *"   # 每 6 小时自动更新一次（UTC）
+    - cron: "*/10 * * * *"   # 每 10 分钟自动更新（GitHub 调度偶有几分钟延迟）
   workflow_dispatch:        # 也可以在 Actions 页面手动触发
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: update-sub
+  cancel-in-progress: false
 
 jobs:
   update:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+      - name: Keep repository active
+        continue-on-error: true
+        run: |
+          last=$(git log -1 --format=%ct)
+          now=$(date +%s)
+          if [ $((now - last)) -gt $((40 * 24 * 3600)) ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "chore: keep repo active ($(date -u +%F))"
+            git push
+          fi
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
