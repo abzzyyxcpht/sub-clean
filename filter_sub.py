@@ -5,11 +5,14 @@
 - 剩余流量：根据响应的 subscription-userinfo 头显示已用/总量和字符进度条
 - 套餐到期：附加剩余天数（北京时间）
 只删除「官网 / 客服」等广告节点。
+网络失败自动重试；内容未变化时不重复写入 Gist；失败时保留 Gist 旧内容。
 """
 import json
 import os
 import re
 import sys
+import time
+import urllib.error
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 
@@ -20,17 +23,30 @@ GIST_FILENAME = os.environ.get("GIST_FILENAME", "clash.yaml")
 DROP = re.compile(r"官网[:：]|客服")
 DATE_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
 CN_TZ = timezone(timedelta(hours=8))
+TIMEOUT = 15
+RETRIES = 3
 
 
 def fetch_origin() -> tuple[str, dict[str, int]]:
-    req = urllib.request.Request(
-        ORIGIN_URL,
-        headers={"User-Agent": "clash-verge/v2.0.0", "Accept": "*/*"},
-    )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        text = resp.read().decode("utf-8")
-        userinfo = parse_userinfo(resp.headers.get("subscription-userinfo"))
-    return text, userinfo
+    last_err: Exception | None = None
+    for attempt in range(1, RETRIES + 1):
+        try:
+            req = urllib.request.Request(
+                ORIGIN_URL,
+                headers={"User-Agent": "clash-verge/v2.0.0", "Accept": "*/*"},
+            )
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+                text = resp.read().decode("utf-8-sig", errors="replace")
+                userinfo = parse_userinfo(resp.headers.get("subscription-userinfo"))
+            if "proxies:" not in text or "proxy-groups:" not in text:
+                raise ValueError("origin response is not a Clash YAML")
+            return text, userinfo
+        except Exception as e:
+            last_err = e
+            print(f"fetch origin attempt {attempt}/{RETRIES} failed: {e}", file=sys.stderr)
+            if attempt < RETRIES:
+                time.sleep(2 * attempt)
+    raise RuntimeError(f"fetch origin failed after {RETRIES} attempts: {last_err}")
 
 
 def parse_userinfo(header: str | None) -> dict[str, int]:
@@ -176,29 +192,61 @@ def filter_clash_yaml(
     return "\n".join(out)
 
 
+def gist_headers() -> dict[str, str]:
+    return {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {GIST_TOKEN}",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "Content-Type": "application/json",
+        "User-Agent": "sub-clean-action",
+    }
+
+
+def current_gist_content() -> str | None:
+    try:
+        req = urllib.request.Request(
+            f"https://api.github.com/gists/{GIST_ID}", headers=gist_headers()
+        )
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        info = data.get("files", {}).get(GIST_FILENAME, {})
+        if info.get("truncated"):
+            return None
+        return info.get("content")
+    except Exception as e:
+        print(f"read current gist failed (will still try to update): {e}", file=sys.stderr)
+        return None
+
+
 def update_gist(content: str) -> None:
+    if current_gist_content() == content:
+        print("gist content unchanged, skip update")
+        return
     body = json.dumps({"files": {GIST_FILENAME: {"content": content}}}).encode("utf-8")
-    req = urllib.request.Request(
-        f"https://api.github.com/gists/{GIST_ID}",
-        data=body,
-        method="PATCH",
-        headers={
-            "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {GIST_TOKEN}",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "Content-Type": "application/json",
-            "User-Agent": "sub-clean-action",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    print("gist updated:", data.get("html_url"))
+    last_err: Exception | None = None
+    for attempt in range(1, RETRIES + 1):
+        try:
+            req = urllib.request.Request(
+                f"https://api.github.com/gists/{GIST_ID}",
+                data=body,
+                method="PATCH",
+                headers=gist_headers(),
+            )
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            print("gist updated:", data.get("html_url"))
+            return
+        except Exception as e:
+            last_err = e
+            print(f"gist update attempt {attempt}/{RETRIES} failed: {e}", file=sys.stderr)
+            if attempt < RETRIES:
+                time.sleep(2 * attempt)
+    raise RuntimeError(f"gist update failed after {RETRIES} attempts: {last_err}")
 
 
 def main() -> int:
     raw, userinfo = fetch_origin()
     cleaned = filter_clash_yaml(raw, userinfo)
-    print("userinfo:", userinfo)
     if "proxies:" not in cleaned or "proxy-groups:" not in cleaned:
         print("filtered content looks invalid, abort", file=sys.stderr)
         return 1
@@ -206,6 +254,7 @@ def main() -> int:
         print("ad/info nodes still present, abort", file=sys.stderr)
         return 1
     print(f"raw {len(raw)} chars -> cleaned {len(cleaned)} chars")
+    print("userinfo:", userinfo)
     out_file = os.environ.get("OUT_FILE")
     if out_file:
         with open(out_file, "w", encoding="utf-8", newline="\n") as f:
