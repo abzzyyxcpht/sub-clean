@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
-"""Fetch the original Clash subscription, strip info nodes, update a GitHub Gist."""
+"""Fetch the original Clash subscription, drop ad/info-only nodes, update a GitHub Gist.
+
+保留「剩余流量」和「套餐到期」信息节点（到期节点会附加剩余天数），
+只删除「官网 / 客服」等广告节点。
+"""
 import json
 import os
 import re
 import sys
 import urllib.request
+from datetime import date, datetime, timedelta, timezone
 
 ORIGIN_URL = os.environ["ORIGIN_URL"]
 GIST_ID = os.environ.get("GIST_ID", "")
 GIST_TOKEN = os.environ.get("GIST_TOKEN", "")
 GIST_FILENAME = os.environ.get("GIST_FILENAME", "clash.yaml")
-DROP = re.compile(r"剩余流量|套餐到期|官网[:：]|客服")
+DROP = re.compile(r"官网[:：]|客服")
+DATE_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
+CN_TZ = timezone(timedelta(hours=8))
 
 
 def fetch_origin() -> str:
@@ -22,7 +29,31 @@ def fetch_origin() -> str:
         return resp.read().decode("utf-8")
 
 
-def filter_clash_yaml(text: str) -> str:
+def expiry_suffix(name: str, today: date) -> str:
+    """给「套餐到期」节点名追加剩余天数，如：套餐到期：2027-01-15（剩余30天）"""
+    if "到期" not in name:
+        return name
+    m = DATE_RE.search(name)
+    if not m:
+        return name
+    try:
+        expire = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return name
+    days = (expire - today).days
+    if days > 0:
+        tip = f"剩余{days}天"
+    elif days == 0:
+        tip = "今天到期"
+    else:
+        tip = f"已过期{-days}天"
+    base = re.sub(r"（(?:剩余\d+天|今天到期|已过期\d+天)）$", "", name)
+    return f"{base}（{tip}）"
+
+
+def filter_clash_yaml(text: str, today: date | None = None) -> str:
+    if today is None:
+        today = datetime.now(CN_TZ).date()
     lines = text.replace("\r\n", "\n").split("\n")
     sections = []
     for line in lines:
@@ -32,32 +63,57 @@ def filter_clash_yaml(text: str) -> str:
         else:
             sections[-1]["lines"].append(line)
 
+    renames: dict[str, str] = {}
+    new_proxies_lines = None
+    for sec in sections:
+        if sec["key"] != "proxies":
+            continue
+        sec_lines = sec["lines"]
+        blocks = []
+        cur = None
+        for line in sec_lines[1:]:
+            if line.startswith("- "):
+                cur = [line]
+                blocks.append(cur)
+            elif cur is not None:
+                cur.append(line)
+            else:
+                blocks.append([line])
+        kept = []
+        for b in blocks:
+            drop = False
+            for i, line in enumerate(b):
+                nm = re.match(r"^(\s*(?:-\s+)?name:\s*)(.*?)\s*$", line)
+                if not nm:
+                    continue
+                old = nm.group(2)
+                if DROP.search(old):
+                    drop = True
+                    break
+                new = expiry_suffix(old, today)
+                if new != old:
+                    renames[old] = new
+                    b[i] = f"{nm.group(1)}{new}"
+            if not drop:
+                kept.extend(b)
+        new_proxies_lines = [sec_lines[0]] + kept
+        break
+
     out = []
     for sec in sections:
         sec_lines = sec["lines"]
-        if sec["key"] == "proxies":
-            blocks = []
-            cur = None
-            for line in sec_lines[1:]:
-                if line.startswith("- "):
-                    cur = [line]
-                    blocks.append(cur)
-                elif cur is not None:
-                    cur.append(line)
-                else:
-                    blocks.append([line])
-            kept = []
-            for b in blocks:
-                if any(re.match(r"^\s*(?:-\s+)?name:", l) and DROP.search(l) for l in b):
-                    continue
-                kept.extend(b)
-            out.append(sec_lines[0])
-            out.extend(kept)
+        if sec["key"] == "proxies" and new_proxies_lines is not None:
+            out.extend(new_proxies_lines)
         elif sec["key"] == "proxy-groups":
             out.append(sec_lines[0])
             for line in sec_lines[1:]:
-                if re.match(r"^\s+-\s+", line) and DROP.search(line):
-                    continue
+                m = re.match(r"^(\s+-\s+)(.*?)\s*$", line)
+                if m:
+                    item = m.group(2)
+                    if DROP.search(item):
+                        continue
+                    if item in renames:
+                        line = m.group(1) + renames[item]
                 out.append(line)
         else:
             out.extend(sec_lines)
@@ -90,7 +146,7 @@ def main() -> int:
         print("filtered content looks invalid, abort", file=sys.stderr)
         return 1
     if DROP.search(cleaned):
-        print("info nodes still present, abort", file=sys.stderr)
+        print("ad/info nodes still present, abort", file=sys.stderr)
         return 1
     print(f"raw {len(raw)} chars -> cleaned {len(cleaned)} chars")
     out_file = os.environ.get("OUT_FILE")
