@@ -1,13 +1,20 @@
 # sub-clean
 
-每 10 分钟拉取机场原始 Clash 订阅并更新到 Gist：
+手动触发的 GitHub Actions 工作流：拉取机场原始 Clash 订阅并更新到 Gist。
 
 - 保留「剩余流量」「套餐到期」信息节点；
-- 「剩余流量」改为根据 `subscription-userinfo` 响应头计算的真实用量：`已用 X/Y ██░░░░░░░░ 0.02%`（字符进度条）；
+- 「剩余流量」改为根据 `subscription-userinfo` 响应头计算的真实用量：`已用 X/Y ░░.. 百分比`（字符进度条）；
 - 「套餐到期」附加剩余天数，如 `（剩余30天）`（按北京时间计算）；
 - 删除「官网 / 客服」等广告节点；
-- 拉取失败自动重试 3 次；内容没变化时跳过写入；失败时 Gist 保留上一次成功的内容；
-- 仓库超过 40 天无提交时，工作流会自动提交一个空 commit，防止 GitHub 因仓库不活跃而停用定时任务。
+- 网络失败自动重试 3 次；内容没变化时跳过写入；失败时 Gist 保留上一次成功的内容。
+
+## 手动触发
+
+Actions 页面点 **Run workflow**，或命令行：
+
+```
+gh workflow run update-sub.yml -R abzzyyxcpht/sub-clean
+```
 
 ## 仓库 Secrets
 
