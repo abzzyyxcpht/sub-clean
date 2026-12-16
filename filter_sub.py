@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Fetch the original Clash subscription, drop ad/info-only nodes, update a GitHub Gist.
+"""Fetch the original Clash subscription, drop ad nodes, update a GitHub Gist.
 
-保留「剩余流量」和「套餐到期」信息节点（到期节点会附加剩余天数），
+保留「剩余流量」和「套餐到期」信息节点：
+- 剩余流量：根据响应的 subscription-userinfo 头显示已用/总量和字符进度条
+- 套餐到期：附加剩余天数（北京时间）
 只删除「官网 / 客服」等广告节点。
 """
 import json
@@ -20,13 +22,62 @@ DATE_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
 CN_TZ = timezone(timedelta(hours=8))
 
 
-def fetch_origin() -> str:
+def fetch_origin() -> tuple[str, dict[str, int]]:
     req = urllib.request.Request(
         ORIGIN_URL,
         headers={"User-Agent": "clash-verge/v2.0.0", "Accept": "*/*"},
     )
     with urllib.request.urlopen(req, timeout=30) as resp:
-        return resp.read().decode("utf-8")
+        text = resp.read().decode("utf-8")
+        userinfo = parse_userinfo(resp.headers.get("subscription-userinfo"))
+    return text, userinfo
+
+
+def parse_userinfo(header: str | None) -> dict[str, int]:
+    """解析 subscription-userinfo 响应头：upload=..; download=..; total=..; expire=.."""
+    info: dict[str, int] = {}
+    if not header:
+        return info
+    for part in header.split(";"):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        try:
+            info[k.strip()] = int(float(v.strip()))
+        except ValueError:
+            pass
+    return info
+
+
+def fmt_bytes(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            if unit == "B":
+                return f"{int(n)}B"
+            s = f"{n:.1f}"
+            if s.endswith(".0"):
+                s = s[:-2]
+            return f"{s}{unit}"
+        n /= 1024
+    return f"{n}B"
+
+
+def usage_bar(percent: float, width: int = 10) -> str:
+    percent = max(0.0, min(percent, 100.0))
+    filled = max(0, min(width, int(round(percent / 100 * width))))
+    return "█" * filled + "░" * (width - filled)
+
+
+def usage_name(old: str, info: dict[str, int]) -> str:
+    """把「剩余流量」节点名改成带用量和字符进度条的形式。"""
+    total = info.get("total", 0)
+    if total <= 0:
+        return old
+    used = info.get("upload", 0) + info.get("download", 0)
+    pct = max(0.0, min(used / total * 100, 100.0))
+    pct_str = "<0.01%" if 0 < pct < 0.01 else f"{pct:.1f}%"
+    prefix = old.split("剩余流量", 1)[0]
+    return f"{prefix}已用 {fmt_bytes(used)}/{fmt_bytes(total)} {usage_bar(pct)} {pct_str}"
 
 
 def expiry_suffix(name: str, today: date) -> str:
@@ -51,7 +102,9 @@ def expiry_suffix(name: str, today: date) -> str:
     return f"{base}（{tip}）"
 
 
-def filter_clash_yaml(text: str, today: date | None = None) -> str:
+def filter_clash_yaml(
+    text: str, userinfo: dict[str, int] | None = None, today: date | None = None
+) -> str:
     if today is None:
         today = datetime.now(CN_TZ).date()
     lines = text.replace("\r\n", "\n").split("\n")
@@ -90,7 +143,10 @@ def filter_clash_yaml(text: str, today: date | None = None) -> str:
                 if DROP.search(old):
                     drop = True
                     break
-                new = expiry_suffix(old, today)
+                if userinfo and "剩余流量" in old:
+                    new = usage_name(old, userinfo)
+                else:
+                    new = expiry_suffix(old, today)
                 if new != old:
                     renames[old] = new
                     b[i] = f"{nm.group(1)}{new}"
@@ -140,8 +196,9 @@ def update_gist(content: str) -> None:
 
 
 def main() -> int:
-    raw = fetch_origin()
-    cleaned = filter_clash_yaml(raw)
+    raw, userinfo = fetch_origin()
+    cleaned = filter_clash_yaml(raw, userinfo)
+    print("userinfo:", userinfo)
     if "proxies:" not in cleaned or "proxy-groups:" not in cleaned:
         print("filtered content looks invalid, abort", file=sys.stderr)
         return 1
