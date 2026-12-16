@@ -2,7 +2,7 @@ name: Update cleaned subscription
 
 on:
   schedule:
-    - cron: "*/10 * * * *"   # 每 10 分钟自动更新（GitHub 调度偶有几分钟延迟）
+    - cron: "4-59/10 * * * *"   # 每 10 分钟自动更新（GitHub 调度偶有几分钟延迟）
   workflow_dispatch:        # 也可以在 Actions 页面手动触发
 
 permissions:
